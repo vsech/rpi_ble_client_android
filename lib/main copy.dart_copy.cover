@@ -1,0 +1,915 @@
+// main.dart
+// Flutter app for Raspberry Pi BLE Netcfg GATT server
+// Uses flutter_reactive_ble for cross-platform BLE.
+//
+// Add to pubspec.yaml:
+// dependencies:
+//   flutter:
+//     sdk: flutter
+//   flutter_reactive_ble: ^5.3.1
+//   provider: ^6.0.5
+//   collection: ^1.18.0
+//   permission_handler: ^11.3.1
+//
+// Android setup (AndroidManifest.xml):
+//   <uses-permission android:name="android.permission.BLUETOOTH" />
+//   <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
+//   <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+//   <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+//   <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+//   <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+//   <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+//   <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" tools:node="remove"/>
+//
+// iOS setup (Info.plist):
+//   NSBluetoothAlwaysUsageDescription / NSBluetoothPeripheralUsageDescription
+//   NSLocationWhenInUseUsageDescription (some iOS versions require for scanning context)
+//
+// This app:
+//  - Scans for devices advertising the service d84a0001-...0001 (or name contains "rpi-netcfg")
+//  - Connects, discovers characteristics
+//  - Reads & writes JSON to WiFi/LAN, subscribes to Status and WiFi Scan notifications
+//  - Simple UI: Devices, Info, WiFi, LAN, Actions
+
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:collection/collection.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
+import 'package:provider/provider.dart';
+import 'package:permission_handler/permission_handler.dart';
+
+// =====================
+// UUIDs (must match backend)
+// =====================
+const String svcUuid = 'd84a0001-4f6f-4e10-8b27-2d9f2d6e0001';
+String uuidN(int n) => 'd84a000$n-4f6f-4e10-8b27-2d9f2d6e000$n';
+final Uuid serviceId = Uuid.parse(svcUuid);
+final Uuid chrDevInfo = Uuid.parse(uuidN(2)); // read/notify
+final Uuid chrScanCtrl = Uuid.parse(uuidN(3)); // write
+final Uuid chrScanRes = Uuid.parse(uuidN(4)); // read/notify
+final Uuid chrWifiCfg = Uuid.parse(uuidN(5)); // read/write
+final Uuid chrLanCfg = Uuid.parse(uuidN(6)); // read/write
+final Uuid chrAction = Uuid.parse(uuidN(7)); // write
+final Uuid chrStatus = Uuid.parse(uuidN(8)); // read/notify
+
+Future<bool> ensureBlePerms() async {
+  // Android 12+ требует SCAN/CONNECT; до 12 — Location для скана
+  final req = <Permission>[
+    Permission.bluetoothScan,
+    Permission.bluetoothConnect,
+    Permission.locationWhenInUse,
+  ];
+  final statuses = await req.request();
+  return statuses.values.every((s) => s.isGranted);
+}
+
+// =====================
+// BLE service wrapper
+// =====================
+class BleNetcfg {
+  BleNetcfg(this._ble);
+  final FlutterReactiveBle _ble;
+
+  String? _deviceId;
+  StreamSubscription<ConnectionStateUpdate>? _connSub;
+
+  QualifiedCharacteristic _qc(Uuid charId) {
+    final devId = _deviceId;
+    if (devId == null) throw StateError('Not connected');
+    return QualifiedCharacteristic(
+        deviceId: devId, serviceId: serviceId, characteristicId: charId);
+  }
+
+  Future<void> connect(String deviceId) async {
+    await _connSub?.cancel();
+    _deviceId = deviceId;
+    final completer = Completer<void>();
+
+    _connSub = _ble
+        .connectToDevice(
+      id: deviceId,
+      connectionTimeout: const Duration(seconds: 20),
+    )
+        .listen((update) {
+      if (update.connectionState == DeviceConnectionState.connected) {
+        if (!completer.isCompleted) completer.complete();
+      } else if (update.connectionState == DeviceConnectionState.disconnected) {
+        if (!completer.isCompleted) completer.completeError('Disconnected');
+      }
+    }, onError: (e) {
+      if (!completer.isCompleted) completer.completeError(e);
+    });
+
+    return completer.future;
+  }
+
+  Future<void> disconnect() async {
+    await _connSub?.cancel();
+    _connSub = null;
+    _deviceId = null;
+  }
+
+  // ---- helpers ----
+  static List<int> _utf8(String s) => utf8.encode(s);
+  static String _str(List<int> v) => utf8.decode(v, allowMalformed: true);
+  static List<int> _jsonBytes(Object obj) => utf8.encode(jsonEncode(obj));
+
+  Future<Map<String, dynamic>> _readJson(Uuid id) async {
+    final data = await _ble.readCharacteristic(_qc(id));
+    final s = _str(data);
+    return _safeJsonDecode(s) as Map<String, dynamic>;
+  }
+
+  Future<void> _writeString(Uuid id, String s) async {
+    await _ble.writeCharacteristicWithResponse(_qc(id), value: _utf8(s));
+  }
+
+  Future<void> _writeJson(Uuid id, Object obj) async {
+    final bytes = _jsonBytes(obj);
+    // Chunk for safety if MTU is small
+    final mtu = 180; // conservative default
+    for (var i = 0; i < bytes.length; i += mtu) {
+      final part = bytes.sublist(i, (i + mtu).clamp(0, bytes.length));
+      await _ble.writeCharacteristicWithResponse(_qc(id), value: part);
+      await Future.delayed(const Duration(milliseconds: 5));
+    }
+  }
+
+  // ---- API ----
+  Future<Map<String, dynamic>> readDeviceInfo() => _readJson(chrDevInfo);
+
+  Stream<Map<String, dynamic>> statusStream() {
+    return _ble
+        .subscribeToCharacteristic(_qc(chrStatus))
+        .transform(_jsonStreamTransformer());
+  }
+
+  Future<Map<String, dynamic>> readStatus() async => _readJson(chrStatus);
+
+  Future<void> startWifiScan() => _writeString(chrScanCtrl, 'start');
+
+  Stream<Map<String, dynamic>> wifiScanStream() {
+    return _ble
+        .subscribeToCharacteristic(_qc(chrScanRes))
+        .transform(_jsonStreamTransformer());
+  }
+
+  Future<Map<String, dynamic>> readWifiCfg() => _readJson(chrWifiCfg);
+  Future<void> writeWifiCfg(Map<String, dynamic> cfg) =>
+      _writeJson(chrWifiCfg, cfg);
+
+  Future<Map<String, dynamic>> readLanCfgAll() => _readJson(chrLanCfg);
+  Future<void> writeLanCfg(Map<String, dynamic> cfg) =>
+      _writeJson(chrLanCfg, cfg);
+
+  Future<void> actionApply() => _writeString(chrAction, 'apply');
+  Future<void> actionReboot() => _writeString(chrAction, 'reboot');
+
+  // ---- JSON stream transformer with naive reassembly ----
+  StreamTransformer<List<int>, Map<String, dynamic>> _jsonStreamTransformer() {
+    final buffer = StringBuffer();
+    Timer? timer;
+    void clear() {
+      buffer.clear();
+      timer?.cancel();
+      timer = null;
+    }
+
+    return StreamTransformer.fromHandlers(handleData: (data, sink) {
+      buffer.write(_str(data));
+      // Try immediate parse
+      final parsed = _tryParseJson(buffer.toString());
+      if (parsed != null) {
+        sink.add(parsed);
+        clear();
+        return;
+      }
+      // If not yet valid JSON, set a short debounce timer to accumulate more chunks
+      timer ??= Timer(const Duration(milliseconds: 150), () {
+        final p2 = _tryParseJson(buffer.toString());
+        if (p2 != null) sink.add(p2);
+        clear();
+      });
+    }, handleDone: (sink) {
+      final p = _tryParseJson(buffer.toString());
+      if (p != null) sink.add(p);
+      sink.close();
+      clear();
+    });
+  }
+
+  static Map<String, dynamic>? _tryParseJson(String s) {
+    try {
+      final v = _safeJsonDecode(s);
+      if (v is Map<String, dynamic>) return v;
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Object _safeJsonDecode(String s) {
+    final trimmed = s.replaceAll('\u0000', '').trim();
+    return jsonDecode(trimmed);
+  }
+}
+
+// =====================
+// App state
+// =====================
+class AppState extends ChangeNotifier {
+  final FlutterReactiveBle ble = FlutterReactiveBle();
+  late final BleNetcfg api = BleNetcfg(ble);
+
+  bool scanning = false;
+  List<DiscoveredDevice> scanResults = [];
+  DiscoveredDevice? connected;
+
+  StreamSubscription<DiscoveredDevice>? _scanSub;
+
+  Future<void> startScan() async {
+    if (scanning) return;
+    scanResults = [];
+    scanning = true;
+    notifyListeners();
+    final service = Uuid.parse(svcUuid);
+    _scanSub = ble.scanForDevices(
+        withServices: [service], scanMode: ScanMode.lowLatency).listen((d) {
+      // Also accept by name if service not in AD
+      if (d.name.toLowerCase().contains('rpi-netcfg') ||
+          d.serviceUuids.contains(service)) {
+        final i = scanResults.indexWhere((e) => e.id == d.id);
+        if (i >= 0) {
+          scanResults[i] = d;
+        } else {
+          scanResults.add(d);
+        }
+        notifyListeners();
+      }
+    }, onError: (e) {
+      scanning = false;
+      notifyListeners();
+    });
+  }
+
+  Future<void> stopScan() async {
+    await _scanSub?.cancel();
+    _scanSub = null;
+    scanning = false;
+    notifyListeners();
+  }
+
+  Future<void> connect(DiscoveredDevice d) async {
+    await stopScan();
+    await api.connect(d.id);
+    connected = d;
+    notifyListeners();
+  }
+
+  Future<void> disconnect() async {
+    await api.disconnect();
+    connected = null;
+    notifyListeners();
+  }
+}
+
+// =====================
+// UI
+// =====================
+void main() {
+  runApp(ChangeNotifierProvider(
+      create: (_) => AppState(), child: const NetcfgApp()));
+}
+
+class NetcfgApp extends StatefulWidget {
+  const NetcfgApp({super.key});
+  @override
+  State<NetcfgApp> createState() => _NetcfgAppState();
+}
+
+class _NetcfgAppState extends State<NetcfgApp> {
+  int _tab = 0;
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'RPI Netcfg',
+      theme: ThemeData(useMaterial3: true, colorSchemeSeed: Colors.blueGrey),
+      home: Scaffold(
+        appBar: AppBar(title: const Text('Raspberry Pi Netcfg over BLE')),
+        body: IndexedStack(index: _tab, children: const [
+          DevicesPage(),
+          InfoPage(),
+          WifiPage(),
+          LanPage(),
+          ActionsPage()
+        ]),
+        bottomNavigationBar: NavigationBar(
+          selectedIndex: _tab,
+          onDestinationSelected: (i) => setState(() => _tab = i),
+          destinations: const [
+            NavigationDestination(
+                icon: Icon(Icons.bluetooth_searching), label: 'Devices'),
+            NavigationDestination(icon: Icon(Icons.memory), label: 'Info'),
+            NavigationDestination(icon: Icon(Icons.wifi), label: 'Wi-Fi'),
+            NavigationDestination(
+                icon: Icon(Icons.settings_ethernet), label: 'LAN'),
+            NavigationDestination(icon: Icon(Icons.power), label: 'Actions'),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class DevicesPage extends StatelessWidget {
+  const DevicesPage({super.key});
+  @override
+  Widget build(BuildContext context) {
+    final s = context.watch<AppState>();
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Row(children: [
+          ElevatedButton.icon(
+            onPressed: s.scanning
+                ? null
+                : () async {
+                    if (!await ensureBlePerms()) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Grant BLE permissions')),
+                      );
+                      return;
+                    }
+                    await s.startScan();
+                  },
+            icon: const Icon(Icons.search),
+            label: const Text('Scan'),
+          ),
+          const SizedBox(width: 12),
+          ElevatedButton.icon(
+            onPressed: s.scanning ? () => s.stopScan() : null,
+            icon: const Icon(Icons.stop),
+            label: const Text('Stop'),
+          ),
+          const Spacer(),
+          if (s.connected != null)
+            FilledButton.icon(
+              onPressed: () => s.disconnect(),
+              icon: const Icon(Icons.link_off),
+              label: Text(
+                  'Disconnect ${s.connected!.name.isNotEmpty ? s.connected!.name : s.connected!.id}'),
+            ),
+        ]),
+        const SizedBox(height: 12),
+        Expanded(
+          child: ListView.separated(
+            itemCount: s.scanResults.length,
+            separatorBuilder: (_, __) => const Divider(),
+            itemBuilder: (ctx, i) {
+              final d = s.scanResults[i];
+              return ListTile(
+                leading: const Icon(Icons.bluetooth),
+                title: Text(d.name.isEmpty ? d.id : d.name),
+                subtitle: Text('RSSI ${d.rssi}  •  ${d.id}'),
+                trailing: FilledButton(
+                  onPressed: () => s.connect(d),
+                  child: const Text('Connect'),
+                ),
+              );
+            },
+          ),
+        ),
+      ]),
+    );
+  }
+}
+
+class InfoPage extends StatefulWidget {
+  const InfoPage({super.key});
+  @override
+  State<InfoPage> createState() => _InfoPageState();
+}
+
+class _InfoPageState extends State<InfoPage> {
+  Map<String, dynamic>? info;
+  Map<String, dynamic>? status;
+  StreamSubscription? _statusSub;
+
+  Future<void> _refresh() async {
+    final api = context.read<AppState>().api;
+    try {
+      await Future.delayed(const Duration(milliseconds: 200));
+      final i = await api.readDeviceInfo();
+      final st = await api.readStatus();
+      setState(() {
+        info = i;
+        status = st;
+      });
+      _statusSub?.cancel();
+      _statusSub = api.statusStream().listen((e) {
+        setState(() => status = e);
+      });
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Error: $e')));
+    }
+  }
+
+  @override
+  void dispose() {
+    _statusSub?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final connected =
+        context.select<AppState, bool>((s) => s.connected != null);
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: ListView(
+        children: [
+          Row(children: [
+            FilledButton.icon(
+                onPressed: connected ? _refresh : null,
+                icon: const Icon(Icons.refresh),
+                label: const Text('Refresh')),
+          ]),
+          const SizedBox(height: 12),
+          if (!connected) const Center(child: Text('Not connected')),
+          if (connected) ...[
+            Card(
+                child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: _kv(info, title: 'Device Info'))),
+            const SizedBox(height: 12),
+            Card(
+                child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: _kv(status, title: 'Status (live)'))),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class WifiPage extends StatefulWidget {
+  const WifiPage({super.key});
+  @override
+  State<WifiPage> createState() => _WifiPageState();
+}
+
+class _WifiPageState extends State<WifiPage> {
+  Map<String, dynamic>? wifiCfg;
+  Map<String, dynamic>? lastScan;
+  StreamSubscription? _scanSub;
+  final ssidCtl = TextEditingController();
+  final pskCtl = TextEditingController();
+
+  @override
+  void dispose() {
+    _scanSub?.cancel();
+    ssidCtl.dispose();
+    pskCtl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    final api = context.read<AppState>().api;
+    try {
+      final cfg = await api.readWifiCfg();
+      setState(() => wifiCfg = cfg);
+      _scanSub?.cancel();
+      _scanSub =
+          api.wifiScanStream().listen((e) => setState(() => lastScan = e));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Error: $e')));
+    }
+  }
+
+  Future<void> _scan() async {
+    try {
+      await context.read<AppState>().api.startWifiScan();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Scan error: $e')));
+    }
+  }
+
+  Future<void> _connectWifi() async {
+    final ssid = ssidCtl.text.trim();
+    final psk = pskCtl.text;
+    if (ssid.isEmpty) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('SSID required')));
+      return;
+    }
+    try {
+      await context
+          .read<AppState>()
+          .api
+          .writeWifiCfg({'ssid': ssid, if (psk.isNotEmpty) 'psk': psk});
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Wi-Fi connect sent')));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Error: $e')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final connected =
+        context.select<AppState, bool>((s) => s.connected != null);
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: ListView(
+        children: [
+          Row(children: [
+            FilledButton.icon(
+                onPressed: connected ? _load : null,
+                icon: const Icon(Icons.wifi_tethering),
+                label: const Text('Load Wi-Fi state')),
+            const SizedBox(width: 12),
+            FilledButton.icon(
+                onPressed: connected ? _scan : null,
+                icon: const Icon(Icons.search),
+                label: const Text('Scan')),
+          ]),
+          const SizedBox(height: 12),
+          if (!connected) const Center(child: Text('Not connected')),
+          if (connected) ...[
+            Card(
+                child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: _kv(wifiCfg, title: 'Current Wi-Fi'))),
+            const SizedBox(height: 12),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('Connect to network',
+                          style: TextStyle(fontWeight: FontWeight.bold)),
+                      const SizedBox(height: 8),
+                      TextField(
+                          controller: ssidCtl,
+                          decoration: const InputDecoration(labelText: 'SSID')),
+                      const SizedBox(height: 8),
+                      TextField(
+                          controller: pskCtl,
+                          decoration: const InputDecoration(
+                              labelText: 'Password (optional)'),
+                          obscureText: true),
+                      const SizedBox(height: 8),
+                      Align(
+                          alignment: Alignment.centerRight,
+                          child: FilledButton(
+                              onPressed: _connectWifi,
+                              child: const Text('Connect'))),
+                    ]),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Card(
+                child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: _wifiScanList(lastScan))),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _wifiScanList(Map<String, dynamic>? scan) {
+    final aps =
+        (scan?['aps'] as List?)?.cast<Map<String, dynamic>>() ?? const [];
+    String humanTs = '';
+    if (scan != null) {
+      final tsRaw = scan['ts'];
+      if (tsRaw is num) {
+        humanTs = DateTime.fromMillisecondsSinceEpoch((tsRaw * 1000).round())
+            .toLocal()
+            .toString();
+      }
+    }
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(children: [
+        const Text('Wi-Fi Scan Results',
+            style: TextStyle(fontWeight: FontWeight.bold)),
+        const Spacer(),
+        Text(humanTs),
+      ]),
+      const SizedBox(height: 8),
+      if (aps.isEmpty) const Text('— no results —'),
+      for (final ap in aps)
+        ListTile(
+          leading: const Icon(Icons.network_wifi),
+          title: Text((ap['ssid']?.toString().isNotEmpty ?? false)
+              ? ap['ssid'].toString()
+              : '<hidden>'),
+          subtitle: Text(
+              'Signal ${ap['signal'] ?? ap['sign'] ?? '?'} • Security ${ap['security'] ?? ap['secu'] ?? '?'}'),
+          trailing: TextButton(
+            onPressed: () => ssidCtl.text = ap['ssid']?.toString() ?? '',
+            child: const Text('Use'),
+          ),
+        ),
+    ]);
+  }
+}
+
+class LanPage extends StatefulWidget {
+  const LanPage({super.key});
+  @override
+  State<LanPage> createState() => _LanPageState();
+}
+
+class _LanPageState extends State<LanPage> {
+  Map<String, dynamic>? lan;
+  String? selectedDev;
+
+  final _formKey = GlobalKey<FormState>();
+  final method = ValueNotifier<String>('dhcp');
+  final ipCtl = TextEditingController();
+  final maskCtl = TextEditingController();
+  final gwCtl = TextEditingController();
+  final dnsCtl = TextEditingController(); // comma or space separated
+
+  // Correct IPv4 0-255 with anchors
+  final RegExp _ipv4 = RegExp(
+      r'^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$');
+
+  @override
+  void dispose() {
+    ipCtl.dispose();
+    maskCtl.dispose();
+    gwCtl.dispose();
+    dnsCtl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    try {
+      final m = await context.read<AppState>().api.readLanCfgAll();
+      setState(() {
+        lan = m;
+        final ifs = (m['ifaces'] as List?)?.cast<Map<String, dynamic>>() ?? [];
+        if (ifs.isNotEmpty) _selectIface(ifs.first['device']);
+      });
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Error: $e')));
+    }
+  }
+
+  void _selectIface(String? dev) {
+    if (dev == null) return;
+    setState(() => selectedDev = dev);
+    final ifs = (lan?['ifaces'] as List?)?.cast<Map<String, dynamic>>() ?? [];
+    final cur =
+        ifs.firstWhereOrNull((e) => e['device'] == dev) ?? <String, dynamic>{};
+    method.value = (cur['method'] ?? 'dhcp') as String;
+    ipCtl.text = (cur['ip'] ?? '') as String;
+    maskCtl.text = (cur['mask'] ?? '') as String;
+    gwCtl.text = (cur['gw'] ?? '') as String;
+    final dns = ((cur['dns'] as List?)?.cast<String>()) ?? const [];
+    dnsCtl.text = dns.join(',');
+  }
+
+  Future<void> _apply() async {
+    if (!_formKey.currentState!.validate()) return;
+    final dev = selectedDev;
+    if (dev == null) return;
+    final cfg = <String, dynamic>{'device': dev, 'method': method.value};
+    if (method.value == 'static') {
+      cfg['ip'] = ipCtl.text.trim();
+      cfg['mask'] = maskCtl.text.trim();
+      cfg['gw'] = gwCtl.text.trim();
+      final dns = dnsCtl.text
+          .split(RegExp(r'[,\n\s]+'))
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty && _ipv4.hasMatch(e))
+          .toList();
+      cfg['dns'] = dns;
+    }
+    try {
+      await context.read<AppState>().api.writeLanCfg(cfg);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('LAN config sent')));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Error: $e')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final connected =
+        context.select<AppState, bool>((s) => s.connected != null);
+    final ifs =
+        (lan?['ifaces'] as List?)?.cast<Map<String, dynamic>>() ?? const [];
+
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: ListView(
+        children: [
+          Row(children: [
+            FilledButton.icon(
+                onPressed: connected ? _load : null,
+                icon: const Icon(Icons.refresh),
+                label: const Text('Load LAN state')),
+          ]),
+          const SizedBox(height: 12),
+          if (!connected) const Center(child: Text('Not connected')),
+          if (connected) ...[
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('Interfaces',
+                          style: TextStyle(fontWeight: FontWeight.bold)),
+                      const SizedBox(height: 8),
+                      if (ifs.isEmpty) const Text('— no interfaces —'),
+                      for (final e in ifs)
+                        ListTile(
+                          leading: const Icon(Icons.settings_ethernet),
+                          title: Text(e['device'] ?? ''),
+                          subtitle:
+                              Text('${e['method'] ?? ''}  ${e['ip'] ?? ''}'),
+                          selected: selectedDev == e['device'],
+                          onTap: () => _selectIface(e['device']),
+                        ),
+                    ]),
+              ),
+            ),
+            const SizedBox(height: 12),
+            if (selectedDev != null)
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Form(
+                    key: _formKey,
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('Edit ${selectedDev!}',
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.bold)),
+                          const SizedBox(height: 8),
+                          Row(children: [
+                            const Text('Method:'),
+                            const SizedBox(width: 12),
+                            ValueListenableBuilder<String>(
+                              valueListenable: method,
+                              builder: (_, v, __) => DropdownButton<String>(
+                                value: v,
+                                items: const [
+                                  DropdownMenuItem(
+                                      value: 'dhcp', child: Text('DHCP')),
+                                  DropdownMenuItem(
+                                      value: 'static', child: Text('Static'))
+                                ],
+                                onChanged: (x) => method.value = x ?? 'dhcp',
+                              ),
+                            ),
+                          ]),
+                          const SizedBox(height: 8),
+                          ValueListenableBuilder<String>(
+                            valueListenable: method,
+                            builder: (_, v, __) => Column(children: [
+                              if (v == 'static') ...[
+                                _tf(ipCtl, 'IP', validator: _reqIp),
+                                _tf(maskCtl, 'Mask', validator: _reqIp),
+                                _tf(gwCtl, 'Gateway', validator: _reqIp),
+                                _tf(dnsCtl, 'DNS (comma/space separated)',
+                                    validator: _optDns),
+                              ]
+                            ]),
+                          ),
+                          const SizedBox(height: 8),
+                          Align(
+                              alignment: Alignment.centerRight,
+                              child: FilledButton(
+                                  onPressed: _apply,
+                                  child: const Text('Apply'))),
+                        ]),
+                  ),
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  String? _reqIp(String? v) {
+    v = v?.trim();
+    if (v == null || v.isEmpty) return 'Required';
+    if (!_ipv4.hasMatch(v)) return 'Invalid IPv4';
+    return null;
+  }
+
+  String? _optDns(String? v) {
+    final s = v?.trim();
+    if (s == null || s.isEmpty) return null; // optional
+    final items = s.split(RegExp(r'[,\n\s]+')).where((e) => e.isNotEmpty);
+    for (final ip in items) {
+      if (!_ipv4.hasMatch(ip)) return 'Invalid DNS "$ip"';
+    }
+    return null;
+  }
+
+  Widget _tf(TextEditingController c, String label,
+      {String? Function(String?)? validator}) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: TextFormField(
+          controller: c,
+          decoration: InputDecoration(labelText: label),
+          validator: validator),
+    );
+  }
+}
+
+class ActionsPage extends StatelessWidget {
+  const ActionsPage({super.key});
+  Future<void> _do(
+      BuildContext context, Future<void> Function() fn, String okMsg) async {
+    try {
+      await fn();
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(okMsg)));
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Error: $e')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final connected =
+        context.select<AppState, bool>((s) => s.connected != null);
+    final api = context.read<AppState>().api;
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: ListView(
+        children: [
+          FilledButton.icon(
+              onPressed: connected
+                  ? () => _do(context, api.actionApply, 'Apply sent')
+                  : null,
+              icon: const Icon(Icons.check),
+              label: const Text('Apply')),
+          const SizedBox(height: 12),
+          FilledButton.icon(
+              onPressed: connected
+                  ? () => _do(context, api.actionReboot, 'Reboot sent')
+                  : null,
+              icon: const Icon(Icons.restart_alt),
+              label: const Text('Reboot')),
+        ],
+      ),
+    );
+  }
+}
+
+// ============ helpers ============
+Widget _kv(Map<String, dynamic>? m, {String? title}) {
+  if (m == null) return const Text('—');
+  return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+    if (title != null)
+      Text(title, style: const TextStyle(fontWeight: FontWeight.bold)),
+    if (title != null) const SizedBox(height: 6),
+    ...m.entries.map((e) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 2),
+        child: Row(children: [
+          Expanded(
+              flex: 3,
+              child:
+                  Text(e.key, style: const TextStyle(fontFamily: 'monospace'))),
+          const SizedBox(width: 6),
+          Expanded(
+              flex: 5,
+              child: Text(e.value is List
+                  ? (e.value as List).join(', ')
+                  : '${e.value}')),
+        ]))),
+  ]);
+}
